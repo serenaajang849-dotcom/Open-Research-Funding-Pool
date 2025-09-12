@@ -7,6 +7,8 @@
 (define-constant ERR-INSUFFICIENT-FUNDS (err u412))
 (define-constant ERR-MILESTONE-NOT-READY (err u413))
 (define-constant ERR-INVALID-STATUS (err u414))
+(define-constant ERR-SELF-DELEGATION (err u415))
+(define-constant ERR-NO-DELEGATION (err u416))
 
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant VOTING-PERIOD u144)
@@ -59,6 +61,16 @@
   { verified-by: principal, verified-at: uint }
 )
 
+(define-map user-delegations
+  { delegator: principal }
+  { delegate: principal, delegated-at: uint }
+)
+
+(define-map delegate-power
+  { delegate: principal }
+  { total-delegated-power: uint, active-delegators: uint }
+)
+
 (define-read-only (get-proposal (proposal-id uint))
   (map-get? proposals { proposal-id: proposal-id })
 )
@@ -83,6 +95,28 @@
   (var-get next-proposal-id)
 )
 
+(define-read-only (get-user-delegation (delegator principal))
+  (map-get? user-delegations { delegator: delegator })
+)
+
+(define-read-only (get-delegate-power (delegate principal))
+  (default-to { total-delegated-power: u0, active-delegators: u0 }
+    (map-get? delegate-power { delegate: delegate })
+  )
+)
+
+(define-read-only (get-effective-voting-power (user principal))
+  (let (
+    (tokens (get-user-tokens user))
+    (delegation (get-user-delegation user))
+  )
+    (if (is-some delegation)
+      u0
+      (+ tokens (get total-delegated-power (get-delegate-power user)))
+    )
+  )
+)
+
 (define-public (mint-tokens (amount uint))
   (begin
     (asserts! (> amount u0) ERR-INVALID-AMOUNT)
@@ -102,6 +136,52 @@
     (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
     (var-set total-pool-funds (+ (var-get total-pool-funds) amount))
     (ok amount)
+  )
+)
+
+(define-public (delegate-voting-power (delegate principal))
+  (let (
+    (delegator-tokens (get-user-tokens tx-sender))
+    (current-delegation (get-user-delegation tx-sender))
+    (delegate-info (get-delegate-power delegate))
+  )
+    (asserts! (not (is-eq tx-sender delegate)) ERR-SELF-DELEGATION)
+    (asserts! (> delegator-tokens u0) ERR-INVALID-AMOUNT)
+    (asserts! (is-none current-delegation) ERR-ALREADY-VOTED)
+    
+    (map-set user-delegations
+      { delegator: tx-sender }
+      { delegate: delegate, delegated-at: stacks-block-height }
+    )
+    
+    (map-set delegate-power
+      { delegate: delegate }
+      {
+        total-delegated-power: (+ (get total-delegated-power delegate-info) delegator-tokens),
+        active-delegators: (+ (get active-delegators delegate-info) u1)
+      }
+    )
+    (ok delegate)
+  )
+)
+
+(define-public (undelegate-voting-power)
+  (let (
+    (delegator-tokens (get-user-tokens tx-sender))
+    (delegation (unwrap! (get-user-delegation tx-sender) ERR-NO-DELEGATION))
+    (delegate (get delegate delegation))
+    (delegate-info (get-delegate-power delegate))
+  )
+    (map-delete user-delegations { delegator: tx-sender })
+    
+    (map-set delegate-power
+      { delegate: delegate }
+      {
+        total-delegated-power: (- (get total-delegated-power delegate-info) delegator-tokens),
+        active-delegators: (- (get active-delegators delegate-info) u1)
+      }
+    )
+    (ok delegate)
   )
 )
 
@@ -172,10 +252,13 @@
 )
 
 (define-public (vote-on-proposal (proposal-id uint) (vote bool))
-  (let ((proposal (unwrap! (get-proposal proposal-id) ERR-NOT-FOUND)))
+  (let (
+    (proposal (unwrap! (get-proposal proposal-id) ERR-NOT-FOUND))
+    (voting-power (get-effective-voting-power tx-sender))
+  )
     (asserts! (is-none (get-user-vote proposal-id tx-sender)) ERR-ALREADY-VOTED)
     (asserts! (< stacks-block-height (get voting-ends-at proposal)) ERR-VOTING-ENDED)
-    (asserts! (> (get-user-tokens tx-sender) u0) ERR-UNAUTHORIZED)
+    (asserts! (> voting-power u0) ERR-UNAUTHORIZED)
     
     (map-set user-votes
       { proposal-id: proposal-id, voter: tx-sender }
@@ -185,11 +268,11 @@
     (if vote
       (map-set proposals
         { proposal-id: proposal-id }
-        (merge proposal { yes-votes: (+ (get yes-votes proposal) (get-user-tokens tx-sender)) })
+        (merge proposal { yes-votes: (+ (get yes-votes proposal) voting-power) })
       )
       (map-set proposals
         { proposal-id: proposal-id }
-        (merge proposal { no-votes: (+ (get no-votes proposal) (get-user-tokens tx-sender)) })
+        (merge proposal { no-votes: (+ (get no-votes proposal) voting-power) })
       )
     )
     (ok true)
