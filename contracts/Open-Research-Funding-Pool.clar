@@ -11,6 +11,8 @@
 (define-constant ERR-NO-DELEGATION (err u416))
 (define-constant ERR-REPUTATION-LOCKED (err u417))
 (define-constant ERR-INVALID-TIER (err u418))
+(define-constant ERR-AMENDMENT-LIMIT (err u419))
+(define-constant ERR-TOO-EARLY (err u420))
 
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant VOTING-PERIOD u144)
@@ -21,6 +23,8 @@
 (define-constant PROPOSAL-FAIL-PENALTY u25)
 (define-constant REPUTATION-DECAY-PERIOD u8640)
 (define-constant MIN-REPUTATION-THRESHOLD u50)
+(define-constant MAX-AMENDMENTS u3)
+(define-constant MIN-BLOCKS-BEFORE-AMENDMENT u24)
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var total-pool-funds uint u0)
@@ -38,7 +42,8 @@
     yes-votes: uint,
     no-votes: uint,
     status: (string-ascii 20),
-    current-milestone: uint
+    current-milestone: uint,
+    amendment-count: uint
   }
 )
 
@@ -97,6 +102,20 @@
     score-change: int,
     proposal-id: uint,
     timestamp: uint
+  }
+)
+
+(define-map proposal-amendments
+  { proposal-id: uint, amendment-id: uint }
+  {
+    old-title: (string-ascii 100),
+    old-description: (string-ascii 500),
+    old-funding: uint,
+    new-title: (string-ascii 100),
+    new-description: (string-ascii 500),
+    new-funding: uint,
+    amended-at: uint,
+    reason: (string-ascii 300)
   }
 )
 
@@ -185,6 +204,26 @@
         )
       )
     )
+  )
+)
+
+(define-read-only (get-amendment (proposal-id uint) (amendment-id uint))
+  (map-get? proposal-amendments { proposal-id: proposal-id, amendment-id: amendment-id })
+)
+
+(define-read-only (can-amend-proposal (proposal-id uint) (researcher principal))
+  (match (get-proposal proposal-id)
+    proposal
+    (let (
+      (is-researcher (is-eq (get researcher proposal) researcher))
+      (is-voting (is-eq (get status proposal) "voting"))
+      (below-limit (< (get amendment-count proposal) MAX-AMENDMENTS))
+      (time-elapsed (>= (- stacks-block-height (get submitted-at proposal)) MIN-BLOCKS-BEFORE-AMENDMENT))
+      (not-ended (< stacks-block-height (get voting-ends-at proposal)))
+    )
+      (and is-researcher is-voting below-limit time-elapsed not-ended)
+    )
+    false
   )
 )
 
@@ -290,7 +329,8 @@
         yes-votes: u0,
         no-votes: u0,
         status: "voting",
-        current-milestone: u0
+        current-milestone: u0,
+        amendment-count: u0
       }
     )
     
@@ -531,5 +571,59 @@
       }
     )
     (ok true)
+  )
+)
+
+(define-public (amend-proposal
+    (proposal-id uint)
+    (new-title (optional (string-ascii 100)))
+    (new-description (optional (string-ascii 500)))
+    (new-funding (optional uint))
+    (reason (string-ascii 300))
+  )
+  (let ((proposal (unwrap! (get-proposal proposal-id) ERR-NOT-FOUND)))
+    (asserts! (is-eq (get researcher proposal) tx-sender) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status proposal) "voting") ERR-INVALID-STATUS)
+    (asserts! (< (get amendment-count proposal) MAX-AMENDMENTS) ERR-AMENDMENT-LIMIT)
+    (asserts! (>= (- stacks-block-height (get submitted-at proposal)) MIN-BLOCKS-BEFORE-AMENDMENT) ERR-TOO-EARLY)
+    (asserts! (< stacks-block-height (get voting-ends-at proposal)) ERR-VOTING-ENDED)
+    
+    (let (
+      (old-title (get title proposal))
+      (old-description (get description proposal))
+      (old-funding (get total-funding proposal))
+      (updated-title (default-to old-title new-title))
+      (updated-description (default-to old-description new-description))
+      (updated-funding (default-to old-funding new-funding))
+      (amendment-id (+ (get amendment-count proposal) u1))
+    )
+      (asserts! (> updated-funding u0) ERR-INVALID-AMOUNT)
+      
+      (map-set proposal-amendments
+        { proposal-id: proposal-id, amendment-id: amendment-id }
+        {
+          old-title: old-title,
+          old-description: old-description,
+          old-funding: old-funding,
+          new-title: updated-title,
+          new-description: updated-description,
+          new-funding: updated-funding,
+          amended-at: stacks-block-height,
+          reason: reason
+        }
+      )
+      
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal {
+          title: updated-title,
+          description: updated-description,
+          total-funding: updated-funding,
+          amendment-count: amendment-id
+        })
+      )
+      
+      (ok amendment-id)
+    )
   )
 )
